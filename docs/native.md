@@ -176,6 +176,16 @@ A manual run builds and tests the gems and uploads them as artifacts named `gem-
 
 ### Releasing a version
 
-1. Run the parity check locally in both modes (see [Parity](#parity)).
-2. Set `IngredientParser::VERSION` and date the `CHANGELOG.md` entry; commit and push.
-3. Tag and push: `git tag v0.1.0 && git push origin v0.1.0`.
+1. Describe the changes under `## [Unreleased]` in `CHANGELOG.md`, and commit and push them.
+2. Run `script/release X.Y.Z`.
+
+The script stops at the first failure. It:
+
+1. checks that you are on `main`, with a clean tree that matches `origin/main`, and that the changelog has release notes;
+2. builds the extension and runs the tests in both modes, Standard, `cargo fmt`, Clippy and `cargo test`;
+3. runs the parity check (labels and parsed output natively, parsed output in pure Ruby, and the foundation-foods golden in four parallel shards), which needs the local golden files;
+4. sets `IngredientParser::VERSION`, dates the changelog entry, updates `Gemfile.lock`, commits `Release X.Y.Z` and tags `vX.Y.Z`;
+5. asks before it pushes `main` and the tag;
+6. follows the release workflow and waits until RubyGems.org lists all seven gems.
+
+`--dry-run` runs only the checks of steps 2 and 3, on the current working tree. `--skip-parity` skips step 3, for a machine without golden files. `--yes` pushes without asking.

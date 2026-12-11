@@ -1,0 +1,181 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Release a new version of the gem.
+#
+#   script/release 0.2.0 [--skip-parity] [--yes]
+#   script/release 0.2.0 --dry-run    # only the checks: no commit, tag or push
+#
+# Checks the working tree, runs every check, bumps the version, dates the
+# changelog, commits, tags vX.Y.Z and pushes. The tag starts
+# .github/workflows/release.yml, which builds, tests and publishes the gems.
+# The script then follows that run and waits until RubyGems.org lists every gem.
+
+require "date"
+require "fileutils"
+require "json"
+require "net/http"
+require "optparse"
+require "rubygems/version"
+
+ROOT = File.expand_path("..", __dir__)
+VERSION_FILE = File.join(ROOT, "lib/ingredient_parser/version.rb")
+CHANGELOG = File.join(ROOT, "CHANGELOG.md")
+PLATFORMS = %w[ruby arm64-darwin x86_64-darwin aarch64-linux x86_64-linux aarch64-linux-musl x86_64-linux-musl].freeze
+PARITY_SHARDS = %w[allrecipes,tc,ba,manual cookstr,bbc nyt corpus].freeze
+
+def step(title)
+  puts "\n== #{title}"
+end
+
+def run(*command, env: {})
+  puts "$ #{command.join(" ")}"
+  system(env, *command, chdir: ROOT, exception: false) || abort("Failed: #{command.join(" ")}")
+end
+
+def capture(*command)
+  output = IO.popen(command, chdir: ROOT, err: [:child, :out], &:read)
+  abort("Failed: #{command.join(" ")}\n#{output}") unless $?.success?
+  output.strip
+end
+
+def current_version
+  File.read(VERSION_FILE)[/VERSION = "([^"]+)"/, 1] || abort("No VERSION in #{VERSION_FILE}")
+end
+
+def check_working_tree
+  step "Working tree"
+  branch = capture("git", "branch", "--show-current")
+  abort "Release from main, not #{branch}." unless branch == "main"
+  abort "The working tree has uncommitted changes." unless capture("git", "status", "--porcelain").empty?
+  run "git", "fetch", "--quiet", "origin", "main"
+  abort "main differs from origin/main; pull or push first." unless capture("git", "rev-parse", "HEAD") == capture("git", "rev-parse", "origin/main")
+end
+
+def unreleased_notes
+  changelog = File.read(CHANGELOG)
+  notes = changelog[/^## \[Unreleased\]\n(.*?)(?=^## \[)/m, 1].to_s.strip
+  abort "CHANGELOG.md has nothing under ## [Unreleased]. Describe the release there first." if notes.empty?
+  notes
+end
+
+def run_checks(skip_parity:)
+  step "Checks"
+  run "bundle", "exec", "rake", "compile"
+  run "bundle", "exec", "rake", "test"
+  run "bundle", "exec", "rake", "test", env: {"INGREDIENT_PARSER_PURE_RUBY" => "1"}
+  run "bundle", "exec", "standardrb"
+  run "cargo", "fmt", "--check"
+  run "cargo", "clippy", "--all-targets", "--release", "--", "-D", "warnings"
+  run "cargo", "test", "--release"
+  run_parity unless skip_parity
+end
+
+# The golden files are not in the repository (docs/parity.md), so parity runs
+# only where they have been generated.
+def run_parity
+  step "Parity"
+  golden_dir = File.join(ROOT, "tmp/golden")
+  unless File.exist?(File.join(golden_dir, "manifest.json"))
+    abort "No golden files in #{golden_dir}. Generate them (docs/parity.md) or pass --skip-parity."
+  end
+
+  out_dir = File.join(ROOT, "tmp/release-parity")
+  jobs = [
+    ["labels", %w[--stage labels], {}],
+    ["parsed", %w[--stage parsed], {}],
+    ["parsed-pure", %w[--stage parsed], {"INGREDIENT_PARSER_PURE_RUBY" => "1"}]
+  ] + PARITY_SHARDS.map { |shard| ["ff-#{shard}", ["--golden", "ff", "--source", shard], {}] }
+
+  pids = jobs.to_h do |name, args, env|
+    log = File.join(out_dir, "#{name}.log")
+    FileUtils.mkdir_p(File.dirname(log))
+    command = ["bundle", "exec", "script/parity", *args, "--out-dir", File.join(out_dir, name)]
+    [name, Process.spawn({"RUBY_YJIT_ENABLE" => "1"}.merge(env), *command, chdir: ROOT, out: log, err: log)]
+  end
+  failed = pids.reject do |name, pid|
+    _, status = Process.wait2(pid)
+    overall = File.read(File.join(out_dir, "#{name}.log")).match(/overall\s+(\d+)\s*\/\s*(\d+)/)
+    puts "#{name}: #{overall ? "#{overall[1]} / #{overall[2]}" : "no result"}"
+    status.success? && overall && overall[1] == overall[2]
+  end
+  abort "Parity failed for #{failed.keys.join(", ")}; see #{out_dir}." unless failed.empty?
+end
+
+def bump(version)
+  step "Version #{version}"
+  File.write(VERSION_FILE, File.read(VERSION_FILE).sub(/VERSION = "[^"]+"/, %(VERSION = "#{version}")))
+  changelog = File.read(CHANGELOG)
+  File.write(CHANGELOG, changelog.sub("## [Unreleased]\n", "## [Unreleased]\n\n## [#{version}] - #{Date.today.iso8601}\n"))
+  run "bundle", "lock"
+  run "git", "add", VERSION_FILE, CHANGELOG, File.join(ROOT, "Gemfile.lock")
+  run "git", "commit", "--quiet", "-m", "Release #{version}"
+  run "git", "tag", "-a", "v#{version}", "-m", "ingredient-parser #{version}"
+end
+
+def confirm_push(version, yes:)
+  return if yes
+
+  print "\nPush main and v#{version}? This publishes the gem. [y/N] "
+  return if $stdin.gets.to_s.strip.casecmp?("y")
+
+  abort "Not pushed. Undo with: git tag -d v#{version} && git reset --hard HEAD~1"
+end
+
+def follow_release(version)
+  step "Release workflow"
+  head = capture("git", "rev-parse", "HEAD")
+  run_id = nil
+  60.times do
+    runs = JSON.parse(capture("gh", "run", "list", "--workflow", "release.yml", "--event", "push", "--limit", "5", "--json", "databaseId,headSha"))
+    run_id = runs.find { |r| r["headSha"] == head }&.fetch("databaseId")
+    break if run_id
+
+    sleep 5
+  end
+  abort "No release run started for v#{version}; check the Actions tab." unless run_id
+
+  run "gh", "run", "watch", run_id.to_s, "--exit-status", "--interval", "30"
+end
+
+def wait_for_rubygems(version)
+  step "RubyGems.org"
+  missing = PLATFORMS
+  40.times do
+    body = Net::HTTP.get(URI("https://rubygems.org/api/v1/versions/ingredient-parser.json"))
+    published = JSON.parse(body).select { |v| v["number"] == version }.map { |v| v["platform"] }
+    missing = PLATFORMS - published
+    break if missing.empty?
+
+    sleep 15
+  end
+  abort "Not yet listed on RubyGems.org: #{missing.join(", ")}." unless missing.empty?
+  puts "ingredient-parser #{version} is published for #{PLATFORMS.join(", ")}."
+end
+
+options = {skip_parity: false, yes: false, dry_run: false}
+OptionParser.new do |o|
+  o.banner = "Usage: script/release VERSION [--skip-parity] [--yes] [--dry-run]"
+  o.on("--skip-parity", "Skip the golden-file parity check") { options[:skip_parity] = true }
+  o.on("--yes", "Push without asking") { options[:yes] = true }
+  o.on("--dry-run", "Run the checks only, on the current working tree") { options[:dry_run] = true }
+end.parse!
+
+version = ARGV.fetch(0) { abort "Usage: script/release VERSION [--skip-parity] [--yes] [--dry-run]" }
+abort "#{version} is not a version like 0.2.0." unless version.match?(/\A\d+\.\d+\.\d+\z/)
+unless Gem::Version.new(version) > Gem::Version.new(current_version)
+  abort "#{version} is not newer than #{current_version}."
+end
+
+check_working_tree unless options[:dry_run]
+unreleased_notes
+run_checks(skip_parity: options[:skip_parity])
+if options[:dry_run]
+  puts "\nAll checks pass. Dry run: nothing committed, tagged or pushed."
+  exit
+end
+bump(version)
+confirm_push(version, yes: options[:yes])
+run "git", "push", "--quiet", "origin", "main", "v#{version}"
+follow_release(version)
+wait_for_rubygems(version)
