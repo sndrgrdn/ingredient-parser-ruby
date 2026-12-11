@@ -1,0 +1,173 @@
+name: Release gems
+
+# Builds the source gem and the precompiled platform gems, installs each
+# platform gem on every supported Ruby, and uploads the gems as artifacts.
+# A manual run stops there. A pushed tag vX.Y.Z also publishes the gems to
+# RubyGems.org through trusted publishing (docs/native.md, "Release").
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  RUBY_VERSIONS: "3.3,3.4,4.0"
+
+jobs:
+  source-gem:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - run: bundle exec rake build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gem-ruby
+          path: pkg/*.gem
+          if-no-files-found: error
+
+  cross-gem:
+    name: Build ${{ matrix.platform }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - arm64-darwin
+          - x86_64-darwin
+          - aarch64-linux
+          - x86_64-linux
+          - aarch64-linux-musl
+          - x86_64-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oxidize-rb/actions/setup-ruby-and-rust@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: false
+          cargo-cache: false
+      - uses: oxidize-rb/actions/cross-gem@v1
+        id: cross-gem
+        with:
+          platform: ${{ matrix.platform }}
+          ruby-versions: ${{ env.RUBY_VERSIONS }}
+      - name: Check the platform gemspec
+        env:
+          GEM_FILE: ${{ steps.cross-gem.outputs.gem-path }}
+        run: |
+          ruby -rrubygems/package -e '
+            spec = Gem::Package.new(ENV.fetch("GEM_FILE")).spec
+            minors = ENV.fetch("RUBY_VERSIONS").split(",")
+            binaries = spec.files.filter_map { |f| f[%r{\Alib/ingredient_parser/([\d.]+)/ingredient_parser_native\.(so|bundle)\z}, 1] }
+            abort "unexpected dependencies: #{spec.dependencies}" unless spec.dependencies.empty?
+            abort "unexpected extensions: #{spec.extensions}" unless spec.extensions.empty?
+            abort "binaries for #{binaries}, expected #{minors}" unless binaries.sort == minors.sort
+            abort "no Ruby files" unless spec.files.include?("lib/ingredient_parser.rb")
+            puts "#{spec.full_name}: #{spec.files.size} files, binaries for #{binaries.join(", ")}"
+          '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gem-${{ matrix.platform }}
+          path: ${{ steps.cross-gem.outputs.gem-path }}
+          if-no-files-found: error
+
+  smoke-test-linux:
+    name: Install ${{ matrix.platform }} on Ruby ${{ matrix.ruby }}
+    needs: cross-gem
+    runs-on: ${{ startsWith(matrix.platform, 'aarch64') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [aarch64-linux, x86_64-linux, aarch64-linux-musl, x86_64-linux-musl]
+        ruby: ["3.3", "3.4", "4.0"]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: gem-${{ matrix.platform }}
+          path: gems
+      - name: Install the gem and parse a sentence
+        run: |
+          docker run --rm -v "$PWD/gems:/gems:ro" \
+            "ruby:${{ matrix.ruby }}${{ endsWith(matrix.platform, 'musl') && '-alpine' || '' }}" \
+            sh -c 'gem install --local /gems/*.gem && cd / && ruby -e "
+              require %q(ingredient_parser)
+              abort %q(native extension not loaded) unless defined?(IngredientParser::Native)
+              p IngredientParser.parse_ingredient(%q(1 red or yellow bell pepper, chopped), foundation_foods: true).foundation_foods.map(&:text)
+            "'
+
+  smoke-test-darwin:
+    name: Install ${{ matrix.platform }} on Ruby ${{ matrix.ruby }}
+    needs: cross-gem
+    runs-on: ${{ matrix.platform == 'x86_64-darwin' && 'macos-15-intel' || 'macos-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [arm64-darwin, x86_64-darwin]
+        ruby: ["3.3", "3.4", "4.0"]
+    steps:
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: gem-${{ matrix.platform }}
+          path: gems
+      - name: Install the gem and parse a sentence
+        run: |
+          gem install --local gems/*.gem
+          cd "$RUNNER_TEMP"
+          ruby -e '
+            require "ingredient_parser"
+            abort "native extension not loaded" unless defined?(IngredientParser::Native)
+            p IngredientParser.parse_ingredient("1 red or yellow bell pepper, chopped", foundation_foods: true).foundation_foods.map(&:text)
+          '
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [source-gem, smoke-test-linux, smoke-test-darwin]
+    runs-on: ubuntu-latest
+    environment: rubygems
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - name: Check that the tag matches the gem version
+        run: |
+          version=$(ruby -Ilib -e 'require "ingredient_parser/version"; print IngredientParser::VERSION')
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gem-*
+          path: gems
+          merge-multiple: true
+      - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+        with:
+          # Only needed for the first release, while the trusted publisher is pending.
+          owner: ${{ vars.RUBYGEMS_OWNER_ID }}
+      # Platform gems first, so no install picks the source gem for lack of a platform gem.
+      - name: Push the gems
+        run: |
+          source_gem="gems/ingredient-parser-$VERSION.gem"
+          test -f "$source_gem"
+          for gem in gems/*.gem; do
+            if [ "$gem" != "$source_gem" ]; then gem push "$gem"; fi
+          done
+          gem push "$source_gem"

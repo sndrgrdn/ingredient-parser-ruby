@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Ruby ${{ matrix.ruby }}, ${{ matrix.mode }}, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        ruby: ["3.3", "3.4", "4.0"]
+        mode: [native, pure]
+    env:
+      MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oxidize-rb/actions/setup-ruby-and-rust@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+          cargo-cache: ${{ matrix.mode == 'native' && 'true' || 'false' }}
+      - name: Compile the native extension
+        if: matrix.mode == 'native'
+        run: bundle exec rake compile
+      - name: Force pure Ruby
+        if: matrix.mode == 'pure'
+        run: echo INGREDIENT_PARSER_PURE_RUBY=1 >> "$GITHUB_ENV"
+      - name: Check which implementation loads
+        run: |
+          bundle exec ruby -e '
+            require "ingredient_parser"
+            native = !!defined?(IngredientParser::Native)
+            abort "expected #{ENV["MODE"]}, native=#{native}" unless native == (ENV["MODE"] == "native")
+          '
+      - run: bundle exec rake test
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oxidize-rb/actions/setup-ruby-and-rust@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - run: bundle exec standardrb
+
+  rust:
+    # The kernels reproduce macOS arm64 libm and Accelerate, and their unit
+    # tests check them against values recorded there.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Ruby is for rb-sys, which clippy runs on the bindings crate.
+      - uses: oxidize-rb/actions/setup-ruby-and-rust@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+          cargo-cache: true
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --release -- -D warnings
+      - run: cargo test

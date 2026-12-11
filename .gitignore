@@ -1,0 +1,9 @@
+/.bundle/
+/pkg/
+/tmp/
+/coverage/
+/lib/ingredient_parser/*.bundle
+/lib/ingredient_parser/*.so
+/ext/ingredient_parser_native/target/
+/target/
+/lib/ingredient_parser/*/ingredient_parser_native.*

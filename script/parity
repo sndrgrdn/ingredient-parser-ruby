@@ -1,0 +1,591 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "fileutils"
+require "json"
+require "optparse"
+require "zlib"
+
+$LOAD_PATH.unshift File.expand_path("../lib", __dir__)
+
+module Parity
+  STAGES = %w[tokens pos features labels parsed].freeze
+  GOLDENS = %w[default ff].freeze
+  FORMAT_VERSION = 1
+  INSPECT_FIELDS = {"tokens" => %w[tokens], "pos" => %w[pos], "labels" => %w[labels scores]}.freeze
+  PYTHON_ERROR_CLASSES = {"ArgumentError" => "ValueError", "TypeError" => "TypeError"}.freeze
+
+  def self.default_golden_dir
+    ENV.fetch("INGREDIENT_PARSER_GOLDEN") do
+      common = `git -C #{__dir__} rev-parse --path-format=absolute --git-common-dir`.strip
+      root = common.empty? ? File.expand_path("..", __dir__) : File.dirname(common)
+      File.join(root, "tmp", "golden")
+    end
+  end
+
+  module Canonical
+    GEM_UNIT = ->(unit) { unit.is_a?(IngredientParser::Units::Unit) }
+
+    module_function
+
+    def parsed(obj, unit_check: GEM_UNIT)
+      {
+        "name" => obj.name.map { |n| text(n) },
+        "size" => text(obj.size),
+        "amount" => obj.amount.map { |a| amount(a, unit_check) },
+        "preparation" => text(obj.preparation),
+        "comment" => text(obj.comment),
+        "purpose" => text(obj.purpose),
+        "foundation_foods" => obj.foundation_foods.map { |f| foundation_food(f) },
+        "sentence" => obj.sentence
+      }
+    end
+
+    def text(obj)
+      return nil if obj.nil?
+
+      {"text" => obj.text, "confidence" => obj.confidence, "starting_index" => obj.starting_index}
+    end
+
+    def amount(obj, unit_check)
+      return composite_amount(obj, unit_check) if obj.respond_to?(:amounts)
+
+      {
+        "type" => "IngredientAmount",
+        "quantity" => quantity_string(obj.quantity),
+        "quantity_type" => quantity_type(obj.quantity),
+        "quantity_max" => quantity_string(obj.quantity_max),
+        "quantity_max_type" => quantity_type(obj.quantity_max),
+        "unit" => obj.unit.to_s,
+        "unit_type" => unit_type(obj.unit, unit_check),
+        "text" => obj.text,
+        "confidence" => obj.confidence,
+        "starting_index" => obj.starting_index,
+        "unit_system" => obj.unit_system.to_s,
+        "APPROXIMATE" => obj.approximate?,
+        "SINGULAR" => obj.singular?,
+        "RANGE" => obj.range?,
+        "MULTIPLIER" => obj.multiplier?,
+        "PREPARED_INGREDIENT" => obj.prepared_ingredient?
+      }
+    end
+
+    def composite_amount(obj, unit_check)
+      {
+        "type" => "CompositeIngredientAmount",
+        "amounts" => obj.amounts.map { |a| amount(a, unit_check) },
+        "join" => obj.join,
+        "subtractive" => obj.subtractive,
+        "text" => obj.text,
+        "confidence" => obj.confidence,
+        "starting_index" => obj.starting_index,
+        "unit_system" => obj.unit_system.to_s
+      }
+    end
+
+    def foundation_food(obj)
+      {
+        "text" => obj.text,
+        "confidence" => obj.confidence,
+        "fdc_id" => obj.fdc_id,
+        "category" => obj.category,
+        "data_type" => obj.data_type,
+        "url" => obj.url,
+        "name_index" => obj.name_index
+      }
+    end
+
+    def quantity_string(value)
+      value.is_a?(Rational) ? "#{value.numerator}/#{value.denominator}" : value.to_s
+    end
+
+    def quantity_type(value)
+      case value
+      when Rational then "Fraction"
+      when String then "str"
+      else "ruby:#{value.class}"
+      end
+    end
+
+    def unit_type(unit, unit_check)
+      return "str" if unit.is_a?(String)
+
+      unit_check.call(unit) ? "Unit" : "ruby:#{unit.class}"
+    end
+
+    # Must run before PostProcessor#parsed is called: Python's parsed mutates token scores.
+    def inspect(debug_info)
+      pre = debug_info.pre_processor
+      tokens = debug_info.post_processor.tokens
+      {
+        "tokens" => pre.tokenized_sentence.map(&:text),
+        "pos" => pre.tokenized_sentence.map(&:pos_tag),
+        "labels" => tokens.map(&:label),
+        "scores" => tokens.map(&:score)
+      }
+    end
+
+    def error(exception)
+      name = exception.class.name
+      {"error" => {"class" => PYTHON_ERROR_CLASSES.fetch(name, name), "message" => exception.message}}
+    end
+  end
+
+  module Compare
+    MISSING = Object.new.freeze
+
+    module_function
+
+    def outcome_diff(expected, actual)
+      return [["$", expected, actual]] if error?(expected) != error?(actual)
+
+      diff(expected, actual)
+    end
+
+    def error?(outcome) = outcome.is_a?(Hash) && outcome.key?("error")
+
+    def diff(expected, actual, path = "$", out = [])
+      case expected
+      when Hash then diff_hash(expected, actual, path, out)
+      when Array then diff_array(expected, actual, path, out)
+      when Float then out << [path, expected, actual] unless same_float?(expected, actual)
+      when Integer then out << [path, expected, actual] unless actual.is_a?(Integer) && actual == expected
+      when String then out << [path, expected, actual] unless actual.is_a?(String) && actual == expected
+      else out << [path, expected, actual] unless actual.equal?(expected)
+      end
+      out
+    end
+
+    def diff_hash(expected, actual, path, out)
+      return out << [path, expected, actual] unless actual.is_a?(Hash)
+
+      expected.each do |key, value|
+        sub = "#{path}.#{key}"
+        if actual.key?(key)
+          diff(value, actual[key], sub, out)
+        else
+          out << [sub, value, MISSING]
+        end
+      end
+      actual.each { |key, value| out << ["#{path}.#{key}", MISSING, value] unless expected.key?(key) }
+    end
+
+    def diff_array(expected, actual, path, out)
+      return out << [path, expected, actual] unless actual.is_a?(Array) && actual.size == expected.size
+
+      expected.each_with_index { |value, i| diff(value, actual[i], "#{path}[#{i}]", out) }
+    end
+
+    def same_float?(expected, actual)
+      return false unless actual.is_a?(Float)
+      return actual.nan? if expected.nan?
+
+      [expected].pack("G") == [actual].pack("G")
+    end
+  end
+
+  class Golden
+    SOURCE_PREFIX = /\A\{"source":"([^"]*)"/
+
+    def initialize(dir)
+      @dir = dir
+      manifest_path = File.join(dir, "manifest.json")
+      abort "No golden files in #{dir}; see docs/parity.md." unless File.exist?(manifest_path)
+      @manifest = JSON.parse(File.read(manifest_path))
+      version = @manifest["format_version"]
+      abort "Golden format #{version} is not #{FORMAT_VERSION}; regenerate it." unless version == FORMAT_VERSION
+    end
+
+    attr_reader :manifest
+
+    def records(file, sources: nil, limit: nil, sample: nil, seed: 1, &block)
+      return enum_for(:records, file, sources:, limit:, sample:, seed:) unless block
+
+      return sample_lines(file, sources, limit, sample, seed).each { |line| yield parse(line) } if sample
+
+      each_line(file, sources, limit) { |line| yield parse(line) }
+    end
+
+    private
+
+    def parse(line) = JSON.parse(line, allow_nan: true)
+
+    def each_line(file, sources, limit)
+      count = 0
+      Zlib::GzipReader.open(File.join(@dir, file), encoding: "UTF-8") do |gz|
+        gz.each_line do |line|
+          break if limit && count >= limit
+          next if sources && !sources.include?(line[SOURCE_PREFIX, 1])
+
+          count += 1
+          yield line
+        end
+      end
+    end
+
+    def sample_lines(file, sources, limit, size, seed)
+      random = Random.new(seed)
+      reservoir = []
+      seen = 0
+      each_line(file, sources, limit) do |line|
+        if reservoir.size < size
+          reservoir << [seen, line]
+        else
+          slot = random.rand(seen + 1)
+          reservoir[slot] = [seen, line] if slot < size
+        end
+        seen += 1
+      end
+      reservoir.sort_by(&:first).map(&:last)
+    end
+  end
+
+  class Stage
+    def initialize(name, golden)
+      @name = name
+      @foundation_foods = golden == "ff"
+    end
+
+    def file
+      return "ff.jsonl.gz" if @foundation_foods
+
+      (@name == "features") ? "features.jsonl.gz" : "default.jsonl.gz"
+    end
+
+    def expected(record)
+      case @name
+      when "parsed" then record.fetch("parsed")
+      when "features" then record.fetch("features")
+      else
+        inspect = record.fetch("inspect")
+        inspect.key?("error") ? inspect : inspect.slice(*INSPECT_FIELDS.fetch(@name))
+      end
+    end
+
+    FF_CONFIDENCE_PATH = /\A\$\.foundation_foods\[\d+\]\.confidence\z/
+    FF_CONFIDENCE_STEP = 1.000001e-6
+
+    def judge(record, actual)
+      diffs = Compare.outcome_diff(expected(record), actual)
+      return [:matched, diffs] if diffs.empty?
+      return [:matched_variant, diffs] if variants(record).any? { |v| Compare.outcome_diff(v, actual).empty? }
+      return [:ff_confidence_only, diffs] if ff_confidence_only?(diffs)
+
+      [:differs, diffs]
+    end
+
+    def ff_confidence_only?(diffs)
+      diffs.all? do |path, expected, actual|
+        path.match?(FF_CONFIDENCE_PATH) && actual.is_a?(Float) && (expected - actual).abs <= FF_CONFIDENCE_STEP
+      end
+    end
+
+    def variants(record)
+      (@name == "parsed") ? record.fetch("parsed_variants", []) : []
+    end
+
+    def actual(sentence)
+      case @name
+      when "parsed"
+        Canonical.parsed(IngredientParser.parse_ingredient(sentence, foundation_foods: @foundation_foods))
+      when "features"
+        IngredientParser.inspect_parser(sentence).pre_processor.sentence_features
+      else
+        Canonical.inspect(IngredientParser.inspect_parser(sentence)).slice(*INSPECT_FIELDS.fetch(@name))
+      end
+    rescue StandardError, ScriptError => e
+      Canonical.error(e)
+    end
+  end
+
+  def self.diff_entry(record, path, expected, actual)
+    entry = {"source" => record["source"], "id" => record["id"], "sentence" => record["sentence"], "path" => path}
+    entry["expected"] = expected unless expected.equal?(Compare::MISSING)
+    entry["actual"] = actual unless actual.equal?(Compare::MISSING)
+    entry
+  end
+
+  class Run
+    def initialize(options)
+      @options = options
+      @stage = Stage.new(options[:stage], options[:golden])
+    end
+
+    def call
+      require "ingredient_parser"
+      golden = Golden.new(@options[:golden_dir])
+      records = golden.records(@stage.file, **@options.slice(:sources, :limit, :sample, :seed))
+      FileUtils.mkdir_p(@options[:out_dir])
+      name = "#{@options[:golden]}-#{@options[:stage]}"
+      diffs_path = File.join(@options[:out_dir], "#{name}.diffs.jsonl")
+      counts = Hash.new { |h, k| h[k] = {"matched" => 0, "matched_variant" => 0, "ff_confidence_only" => 0, "total" => 0} }
+      errors = Hash.new(0)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+      File.open(diffs_path, "w") do |out|
+        records.each do |record|
+          actual = @stage.actual(record["sentence"])
+          errors[actual.dig("error", "class")] += 1 if Compare.error?(actual)
+          verdict, diffs = @stage.judge(record, actual)
+          count = counts[record["source"]]
+          count["total"] += 1
+          count[verdict.to_s] += 1 unless verdict == :differs
+          next if verdict == :matched || verdict == :matched_variant
+
+          diffs.each do |path, expected, got|
+            entry = Parity.diff_entry(record, path, expected, got).merge("verdict" => verdict.to_s)
+            out.puts JSON.generate(entry, allow_nan: true)
+          end
+        end
+      end
+
+      summary = summarize(counts, errors, started, diffs_path)
+      File.write(File.join(@options[:out_dir], "#{name}.summary.json"), JSON.pretty_generate(summary) + "\n")
+      print_summary(summary)
+      overall = summary["overall"]
+      overall["matched"] + overall["matched_variant"] == overall["total"]
+    end
+
+    private
+
+    def summarize(counts, errors, started, diffs_path)
+      overall = %w[matched matched_variant ff_confidence_only total].to_h { |k| [k, counts.values.sum { |c| c[k] }] }
+      {
+        "golden" => @options[:golden],
+        "stage" => @options[:stage],
+        "sources" => counts.sort.to_h,
+        "overall" => overall,
+        "actual_errors" => errors.sort_by { |_, n| -n }.to_h,
+        "seconds" => (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(1),
+        "diffs" => diffs_path
+      }
+    end
+
+    def print_summary(summary)
+      puts "golden=#{summary["golden"]} stage=#{summary["stage"]}"
+      summary["sources"].merge("overall" => summary["overall"]).each do |source, c|
+        matched = c["matched"] + c["matched_variant"]
+        pct = c["total"].zero? ? 0.0 : 100.0 * matched / c["total"]
+        notes = []
+        notes << "#{c["matched_variant"]} match a hash-seed variant" if c["matched_variant"].positive?
+        notes << "#{c["ff_confidence_only"]} differ only in FF confidence" if c["ff_confidence_only"].positive?
+        note = notes.empty? ? "" : "  (#{notes.join("; ")})"
+        puts format("  %-10s %7d / %7d  %7.3f%%%s", source, matched, c["total"], pct, note)
+      end
+      summary["actual_errors"].each { |klass, n| puts "  gem raised #{klass}: #{n}" }
+      puts "  #{summary["seconds"]} s; diffs in #{summary["diffs"]}"
+    end
+  end
+
+  class SelfCheck
+    FakeUnit = Struct.new(:name) do
+      def to_s = name
+    end
+
+    class Fake
+      def initialize(fields) = @fields = fields
+
+      def method_missing(name, *args) = @fields.key?(name) ? @fields[name] : super
+
+      def respond_to_missing?(name, include_private = false) = @fields.key?(name) || super
+    end
+
+    FAKE_UNIT = ->(unit) { unit.is_a?(FakeUnit) }
+
+    def initialize(options)
+      @options = options
+      @random = Random.new(options[:seed])
+      @failures = []
+      @counts = Hash.new(0)
+    end
+
+    def call
+      golden = Golden.new(@options[:golden_dir])
+      filter = @options.slice(:sources, :limit, :sample, :seed)
+      filter[:sample] ||= 2000 unless filter[:limit]
+      {
+        "default.jsonl.gz" => %w[tokens pos labels parsed],
+        "features.jsonl.gz" => %w[features],
+        "ff.jsonl.gz" => %w[parsed]
+      }.each do |file, stages|
+        golden.records(file, **filter).each do |record|
+          stages.each { |stage| check(file, stage, record) }
+        end
+      end
+      @counts.sort.each { |name, n| puts format("  %-28s %d", name, n) }
+      @failures.first(20).each { |f| puts "  FAIL #{f}" }
+      puts @failures.empty? ? "self-check passed" : "self-check FAILED: #{@failures.size} failures"
+      @failures.empty?
+    end
+
+    private
+
+    def check(file, stage_name, record)
+      stage = Stage.new(stage_name, (file == "ff.jsonl.gz") ? "ff" : "default")
+      expected = stage.expected(record)
+      label = "#{file} #{stage_name} #{record["source"]}/#{record["id"]}"
+
+      expect(:identity, label, Compare.diff(expected, deep_copy(expected)).empty?)
+      roundtrip = roundtrip(stage_name, expected, record)
+      expect(:converter_roundtrip, label, Compare.diff(expected, roundtrip).empty?) if roundtrip
+
+      stage.variants(record).each do |variant|
+        verdict = stage.judge(record.except("parsed_variants"), variant).first
+        expect(:variant_differs_from_primary, label, verdict != :matched)
+        @counts["variant verdict without variants: #{verdict}"] += 1
+        expect(:variant_accepted, label, stage.judge(record, variant).first == :matched_variant)
+      end
+
+      path, mutated = mutate(expected)
+      return unless path
+
+      diffs = Compare.diff(expected, mutated)
+      expect(:mutation_detected, "#{label} #{path}", diffs.any? { |p, _, _| p == path })
+    end
+
+    def expect(name, label, ok)
+      @counts[name.to_s] += 1
+      @failures << "#{name} #{label}" unless ok
+    end
+
+    def roundtrip(stage_name, expected, record)
+      return nil if Compare.error?(expected)
+
+      case stage_name
+      when "parsed" then Canonical.parsed(fake_parsed(expected), unit_check: FAKE_UNIT)
+      when "features" then nil
+      else
+        inspect = record.fetch("inspect")
+        tokens = inspect["tokens"].each_index.map do |i|
+          Fake.new(text: inspect["tokens"][i], pos_tag: inspect["pos"][i], label: inspect["labels"][i], score: inspect["scores"][i])
+        end
+        debug = Fake.new(pre_processor: Fake.new(tokenized_sentence: tokens), post_processor: Fake.new(tokens: tokens))
+        Canonical.inspect(debug).slice(*INSPECT_FIELDS.fetch(stage_name))
+      end
+    end
+
+    def fake_parsed(c)
+      Fake.new(
+        name: c["name"].map { |t| fake_text(t) },
+        size: fake_text(c["size"]),
+        amount: c["amount"].map { |a| fake_amount(a) },
+        preparation: fake_text(c["preparation"]),
+        comment: fake_text(c["comment"]),
+        purpose: fake_text(c["purpose"]),
+        foundation_foods: c["foundation_foods"].map { |f| Fake.new(f.transform_keys(&:to_sym)) },
+        sentence: c["sentence"]
+      )
+    end
+
+    def fake_text(c)
+      c && Fake.new(c.transform_keys(&:to_sym))
+    end
+
+    def fake_amount(c)
+      if c["type"] == "CompositeIngredientAmount"
+        fields = c.except("type").transform_keys(&:to_sym)
+        return Fake.new(fields.merge(amounts: c["amounts"].map { |a| fake_amount(a) }))
+      end
+
+      Fake.new(
+        quantity: fake_quantity(c["quantity"], c["quantity_type"]),
+        quantity_max: fake_quantity(c["quantity_max"], c["quantity_max_type"]),
+        unit: (c["unit_type"] == "Unit") ? FakeUnit.new(c["unit"]) : c["unit"],
+        text: c["text"], confidence: c["confidence"], starting_index: c["starting_index"],
+        unit_system: c["unit_system"],
+        approximate?: c["APPROXIMATE"], singular?: c["SINGULAR"], range?: c["RANGE"],
+        multiplier?: c["MULTIPLIER"], prepared_ingredient?: c["PREPARED_INGREDIENT"]
+      )
+    end
+
+    def fake_quantity(value, type)
+      (type == "Fraction") ? Rational(value) : value
+    end
+
+    def mutate(expected)
+      copy = deep_copy(expected)
+      nodes = []
+      collect(copy, "$", nil, nil, nodes)
+      return nil if nodes.empty?
+
+      path, parent, key, value = nodes.sample(random: @random)
+      kind, mutated_path = apply_mutation(parent, key, value, path)
+      @counts["mutation #{kind}"] += 1
+      [mutated_path, copy]
+    end
+
+    def collect(value, path, parent, key, nodes)
+      nodes << [path, parent, key, value] if parent
+      case value
+      when Hash then value.each { |k, v| collect(v, "#{path}.#{k}", value, k, nodes) }
+      when Array then value.each_with_index { |v, i| collect(v, "#{path}[#{i}]", value, i, nodes) }
+      end
+    end
+
+    def apply_mutation(parent, key, value, path)
+      case value
+      when Float
+        parent[key] = (@random.rand < 0.5) ? value.next_float : value.prev_float
+        ["float_ulp", path]
+      when Integer
+        float = @random.rand < 0.5
+        parent[key] = float ? value.to_f : value + 1
+        [float ? "integer_to_float" : "integer_plus_one", path]
+      when String
+        parent[key] = value + "x"
+        ["string", path]
+      when true, false
+        parent[key] = !value
+        ["boolean", path]
+      when nil
+        parent[key] = {}
+        ["null", path]
+      when Array
+        value << nil
+        ["array_length", path]
+      when Hash
+        if value.empty?
+          value["extra"] = nil
+          return ["hash_extra_key", "#{path}.extra"]
+        end
+
+        removed = value.keys.sample(random: @random)
+        value.delete(removed)
+        ["hash_missing_key", "#{path}.#{removed}"]
+      end
+    end
+
+    def deep_copy(value)
+      Marshal.load(Marshal.dump(value))
+    end
+  end
+
+  def self.parse_options(argv)
+    options = {
+      stage: "parsed", golden: "default", seed: 1, self_check: false,
+      golden_dir: default_golden_dir, out_dir: File.expand_path("../tmp/parity", __dir__)
+    }
+    OptionParser.new do |o|
+      o.banner = "Usage: script/parity [options]  (see docs/parity.md)"
+      o.on("--stage STAGE", STAGES, "tokens|pos|features|labels|parsed (default parsed)") { |v| options[:stage] = v }
+      o.on("--golden NAME", GOLDENS, "default|ff (default default)") { |v| options[:golden] = v }
+      o.on("--source LIST", Array, "Only these sources (comma-separated)") { |v| options[:sources] = v }
+      o.on("--limit N", Integer, "Only the first N sentences") { |v| options[:limit] = v }
+      o.on("--sample N", Integer, "A seeded random sample of N sentences") { |v| options[:sample] = v }
+      o.on("--seed N", Integer, "Seed for --sample and --self-check (default 1)") { |v| options[:seed] = v }
+      o.on("--golden-dir DIR", "Golden files (default: main checkout tmp/golden)") { |v| options[:golden_dir] = v }
+      o.on("--out-dir DIR", "Where diffs and summaries go (default tmp/parity)") { |v| options[:out_dir] = v }
+      o.on("--self-check", "Check the comparator against the golden files") { options[:self_check] = true }
+    end.parse!(argv)
+    if options[:golden] == "ff" && options[:stage] != "parsed"
+      abort "--golden ff only has the parsed stage."
+    end
+    options
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  options = Parity.parse_options(ARGV)
+  ok = options[:self_check] ? Parity::SelfCheck.new(options).call : Parity::Run.new(options).call
+  exit(ok ? 0 : 1)
+end

@@ -1,0 +1,39 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Time the gem on the distinct ingredient lines of a recipe corpus.
+#
+#   bundle exec script/benchmark LINES.json [--foundation-foods]
+#
+# Prints one JSON object: load seconds (first parse, which loads the models),
+# parse seconds for the remaining lines, and lines per second.
+
+require "json"
+require "optparse"
+require_relative "../lib/ingredient_parser"
+
+foundation_foods = false
+OptionParser.new { |o| o.on("--foundation-foods") { foundation_foods = true } }.parse!
+path = ARGV.fetch(0)
+
+lines = JSON.parse(File.read(path)).flat_map { |recipe| recipe["ingredients"] }.uniq
+clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+
+start = clock.call
+IngredientParser.parse_ingredient(lines[0], foundation_foods:)
+load = clock.call - start
+
+start = clock.call
+lines.drop(1).each { |line| IngredientParser.parse_ingredient(line, foundation_foods:) }
+parse = clock.call - start
+
+rss_kb = Integer(`ps -o rss= -p #{Process.pid}`.strip, exception: false)
+puts JSON.generate(
+  implementation: "ruby #{RUBY_VERSION}#{" +YJIT" if defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?}",
+  foundation_foods:,
+  lines: lines.size,
+  load_seconds: load.round(3),
+  parse_seconds: parse.round(3),
+  lines_per_second: ((lines.size - 1) / parse).round(1),
+  rss_mb: rss_kb && (rss_kb / 1024.0).round(1)
+)

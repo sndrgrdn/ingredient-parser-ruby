@@ -1,0 +1,37 @@
+[workspace]
+members = ["ext/ingredient_parser_core", "ext/ingredient_parser_native"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace.dependencies]
+ingredient_parser_core = { path = "ext/ingredient_parser_core" }
+magnus = { version = "0.9", features = ["rb-sys"] }
+rb-sys = "0.9"
+rustc-hash = "2"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# The kernels convert between f64, f32 and integer indices on purpose: they
+# reproduce NumPy's float32 rounding and Python's integer arithmetic bit for bit.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+# Bit-exact ports compare floats exactly, as the Ruby and Python code does.
+float_cmp = "allow"
+# Each area's types repeat the area name, as the Ruby classes they back do.
+module_name_repetitions = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

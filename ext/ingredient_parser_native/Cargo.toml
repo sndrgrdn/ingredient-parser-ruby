@@ -1,0 +1,22 @@
+[package]
+name = "ingredient_parser_native"
+version = "0.1.0"
+description = "Ruby bindings of ingredient_parser_core for the ingredient-parser gem"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+# The bindings call into libruby, which only the Ruby process provides. Unit
+# tests live in ingredient_parser_core; the Ruby suite tests the bindings.
+test = false
+doctest = false
+
+[dependencies]
+ingredient_parser_core.workspace = true
+magnus.workspace = true
+rb-sys.workspace = true
+
+[lints]
+workspace = true
